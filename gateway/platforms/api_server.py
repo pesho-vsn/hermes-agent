@@ -122,6 +122,232 @@ def _get_scoped_secret(name, default=None):
 logger = logging.getLogger(__name__)
 
 
+_SOCIAL_TOOL_PREFIX = "vsn_social_media_"
+_SOCIAL_MUTATION_PREFIXES = (
+    "create_", "update_", "delete_", "publish_", "schedule_", "upload_",
+    "run_", "queue_", "refresh_", "sync_", "approve_", "reject_",
+    "submit_", "keep_", "pause_", "resume_", "record_", "act_",
+)
+_SOCIAL_AUTHORITATIVE_READ_TOOLS = {
+    "vsn_social_media_get_post",
+    "vsn_social_media_list_posts",
+}
+_RUN_AUDIT_MAX_JSON_CHARS = 256 * 1024
+_RUN_AUDIT_MAX_DEPTH = 16
+_RUN_AUDIT_MAX_RECORD_IDS = 100
+_RUN_AUDIT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _run_social_audit_kind(tool_name: Any) -> Optional[str]:
+    if not isinstance(tool_name, str):
+        return None
+    if tool_name in _SOCIAL_AUTHORITATIVE_READ_TOOLS:
+        return "social.authoritative_read_back"
+    if not tool_name.startswith(_SOCIAL_TOOL_PREFIX):
+        return None
+    operation = tool_name[len(_SOCIAL_TOOL_PREFIX):]
+    if any(operation.startswith(prefix) for prefix in _SOCIAL_MUTATION_PREFIXES):
+        return "social.write.receipt"
+    return None
+
+
+def _safe_run_audit_identifier(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not _RUN_AUDIT_IDENTIFIER_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _run_audit_contains_failure(value: Any, depth: int = 0) -> bool:
+    """Fail closed on explicit failure markers without retaining the payload."""
+    if depth > _RUN_AUDIT_MAX_DEPTH:
+        return True
+    if isinstance(value, list):
+        return any(_run_audit_contains_failure(item, depth + 1) for item in value)
+    if not isinstance(value, dict):
+        return False
+    for key, item in value.items():
+        if key in {"error", "isError"} and item is not False:
+            return True
+        if key == "success" and item is not True:
+            return True
+        if key == "status":
+            # Business resources may use numeric enum statuses. Only explicit
+            # terminal failure strings are failure evidence here; the tool
+            # executor's is_error flag remains authoritative for transport and
+            # execution failures.
+            if isinstance(item, str) and item.strip().lower() in {
+                "error", "failed", "cancelled", "canceled", "partial",
+            }:
+                return True
+        if isinstance(item, (dict, list)) and _run_audit_contains_failure(item, depth + 1):
+            return True
+    return False
+
+
+def _decode_run_audit_json(value: Any) -> Any:
+    """Decode bounded nested JSON strings used by old and new MCP wrappers."""
+    for _ in range(4):
+        if not isinstance(value, str):
+            return value
+        if len(value) > _RUN_AUDIT_MAX_JSON_CHARS:
+            return None
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return None
+    return None if isinstance(value, str) else value
+
+
+def _unwrap_run_audit_result(result: Any) -> Any:
+    """Normalize MCP text, structured-only, and combined result envelopes."""
+    value = result
+    for _ in range(6):
+        value = _decode_run_audit_json(value)
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            return value
+
+        structured = value.get("structuredContent")
+        if isinstance(structured, dict) and "result" in structured:
+            value = structured["result"]
+            continue
+
+        # Hermes' MCP adapter wraps both text-only and structured-only results
+        # in a top-level result property. Do not unwrap a business payload that
+        # merely happens to have a result property alongside its own fields.
+        if "result" in value and set(value).issubset({"result", "structuredContent"}):
+            value = value["result"]
+            continue
+        return value
+    return None
+
+
+def _collect_run_audit_record_ids(value: Any, record_ids: List[str], depth: int = 0) -> bool:
+    """Collect only stable IDs from known result fields; never arbitrary text."""
+    if depth > _RUN_AUDIT_MAX_DEPTH:
+        return False
+    if isinstance(value, list):
+        for item in value:
+            if not _collect_run_audit_record_ids(item, record_ids, depth + 1):
+                return False
+        return True
+    if not isinstance(value, dict):
+        return True
+
+    # Prefer the resource's canonical id. postId and recordId are fallbacks
+    # for mutation acknowledgements that do not return a full resource.
+    for key in ("id", "postId", "recordId"):
+        if key not in value or value[key] is None:
+            continue
+        identifier = _safe_run_audit_identifier(value[key])
+        if identifier is None:
+            return False
+        if identifier not in record_ids:
+            if len(record_ids) >= _RUN_AUDIT_MAX_RECORD_IDS:
+                return False
+            record_ids.append(identifier)
+        break
+
+    if "recordIds" in value:
+        ids = value["recordIds"]
+        if not isinstance(ids, list):
+            return False
+        for item in ids:
+            identifier = _safe_run_audit_identifier(item)
+            if identifier is None:
+                return False
+            if identifier not in record_ids:
+                if len(record_ids) >= _RUN_AUDIT_MAX_RECORD_IDS:
+                    return False
+                record_ids.append(identifier)
+
+    for key in ("post", "posts", "item", "items", "data"):
+        if key in value and not _collect_run_audit_record_ids(value[key], record_ids, depth + 1):
+            return False
+    return True
+
+
+def _collect_run_audit_owners(value: Any, owners: Dict[str, set], depth: int = 0) -> bool:
+    """Check result owners agree with the tool's tenant-bound arguments."""
+    if depth > _RUN_AUDIT_MAX_DEPTH:
+        return False
+    if isinstance(value, list):
+        return all(_collect_run_audit_owners(item, owners, depth + 1) for item in value)
+    if not isinstance(value, dict):
+        return True
+    for key in ("clientId", "tenantId"):
+        if key not in value:
+            continue
+        identifier = _safe_run_audit_identifier(value[key])
+        if identifier is None:
+            return False
+        owners[key].add(identifier)
+        if len(owners[key]) > 1:
+            return False
+    for key in ("post", "posts", "item", "items", "data"):
+        if key in value and not _collect_run_audit_owners(value[key], owners, depth + 1):
+            return False
+    return True
+
+
+def _project_run_social_audit(
+    tool_name: Any,
+    args: Any,
+    result: Any,
+    *,
+    is_error: Any,
+) -> Optional[Dict[str, Any]]:
+    """Return a bounded receipt projection, never a raw tool result."""
+    kind = _run_social_audit_kind(tool_name)
+    if kind is None or is_error is not False or not isinstance(args, dict):
+        return None
+
+    owner: Dict[str, str] = {}
+    for key in ("clientId", "tenantId"):
+        if key not in args:
+            continue
+        identifier = _safe_run_audit_identifier(args[key])
+        if identifier is None:
+            return None
+        owner[key] = identifier
+    if not owner:
+        return None
+
+    payload = _unwrap_run_audit_result(result)
+    if payload is None or _run_audit_contains_failure(payload):
+        return None
+
+    result_owners = {"clientId": set(), "tenantId": set()}
+    if not _collect_run_audit_owners(payload, result_owners):
+        return None
+    for key, values in result_owners.items():
+        if values and (key not in owner or values != {owner[key]}):
+            return None
+
+    record_ids: List[str] = []
+    if not _collect_run_audit_record_ids(payload, record_ids):
+        return None
+    argument_post_id = _safe_run_audit_identifier(args.get("postId"))
+    if argument_post_id is not None and record_ids and argument_post_id not in record_ids:
+        return None
+    if not record_ids:
+        # Successful update/delete/publish-style operations may return no body;
+        # their stable target ID is still explicit in the private tool args.
+        if argument_post_id is not None:
+            record_ids.append(argument_post_id)
+    if not record_ids:
+        return None
+
+    audit: Dict[str, Any] = {
+        "kind": kind,
+        "recordIds": record_ids,
+        "authoritative": True,
+    }
+    audit.update(owner)
+    return audit
+
+
 def _hermes_version() -> str:
     """Return the canonical Hermes Agent version string.
 
@@ -6186,14 +6412,23 @@ class APIServerAdapter(BasePlatformAdapter):
                     "preview": preview,
                 })
             elif event_type == "tool.completed":
-                _push({
+                event = {
                     "event": "tool.completed",
                     "run_id": run_id,
                     "timestamp": ts,
                     "tool": tool_name,
                     "duration": round(kwargs.get("duration", 0), 3),
                     "error": kwargs.get("is_error", False),
-                })
+                }
+                audit = _project_run_social_audit(
+                    tool_name,
+                    args,
+                    kwargs.get("result"),
+                    is_error=kwargs.get("is_error", False),
+                )
+                if audit is not None:
+                    event["audit"] = audit
+                _push(event)
             elif event_type == "reasoning.available":
                 _push({
                     "event": "reasoning.available",

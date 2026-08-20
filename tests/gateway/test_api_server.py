@@ -625,6 +625,103 @@ class TestDisconnectedAgentReap:
 class TestRunEventCallback:
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "result",
+        [
+            json.dumps({
+                "result": json.dumps({"id": "post-1", "clientId": "client-1", "description": "private copy"}),
+                "structuredContent": {
+                    "result": {"id": "post-1", "postId": None, "clientId": "client-1", "status": 0, "description": "private copy"},
+                },
+            }),
+            json.dumps({
+                "result": json.dumps({"id": "post-1", "clientId": "client-1", "description": "private copy"}),
+            }),
+            {"result": {"id": "post-1", "clientId": "client-1", "description": "private copy"}},
+            {"id": "post-1", "clientId": "client-1", "description": "private copy"},
+        ],
+        ids=("combined", "legacy-text", "structured-only", "direct"),
+    )
+    async def test_social_mutation_emits_only_bounded_audit(self, adapter, result):
+        run_id = "run_social_receipt"
+        queue = asyncio.Queue()
+        adapter._run_streams[run_id] = queue
+        callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
+
+        callback(
+            "tool.completed",
+            "vsn_social_media_create_post",
+            None,
+            {"clientId": "client-1", "post": {"description": "private args"}},
+            duration=1.25,
+            is_error=False,
+            result=result,
+        )
+
+        event = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert event["audit"] == {
+            "kind": "social.write.receipt",
+            "recordIds": ["post-1"],
+            "authoritative": True,
+            "clientId": "client-1",
+        }
+        assert "result" not in event
+        assert "args" not in event
+        assert "private copy" not in json.dumps(event)
+        assert "private args" not in json.dumps(event)
+
+    @pytest.mark.asyncio
+    async def test_social_authoritative_read_emits_matching_projection(self, adapter):
+        run_id = "run_social_read"
+        queue = asyncio.Queue()
+        adapter._run_streams[run_id] = queue
+        callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
+
+        callback(
+            "tool.completed",
+            "vsn_social_media_get_post",
+            None,
+            {"clientId": "client-1", "postId": "post-1"},
+            is_error=False,
+            result=json.dumps({"result": json.dumps({"id": "post-1", "clientId": "client-1"})}),
+        )
+
+        event = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert event["audit"] == {
+            "kind": "social.authoritative_read_back",
+            "recordIds": ["post-1"],
+            "authoritative": True,
+            "clientId": "client-1",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool", "args", "result", "is_error"),
+        [
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, {"error": "private failure"}, False),
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, {"id": "https://private.example/?sig=secret"}, False),
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, {"id": "post-1", "clientId": "other-client"}, False),
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, {"description": "no id"}, False),
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, {"id": "post-1"}, True),
+            ("vsn_social_media_create_post", {"clientId": "client-1"}, "not-json", False),
+            ("read_file", {"clientId": "client-1"}, {"id": "post-1"}, False),
+        ],
+        ids=("failure", "unsafe-id", "owner-mismatch", "no-id", "tool-error", "malformed", "non-social"),
+    )
+    async def test_invalid_social_results_do_not_emit_audit(self, adapter, tool, args, result, is_error):
+        run_id = "run_social_rejected"
+        queue = asyncio.Queue()
+        adapter._run_streams[run_id] = queue
+        callback = adapter._make_run_event_callback(run_id, asyncio.get_running_loop())
+
+        callback("tool.completed", tool, None, args, is_error=is_error, result=result)
+
+        event = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert "audit" not in event
+        assert "result" not in event
+        assert "args" not in event
+
+    @pytest.mark.asyncio
     async def test_subagent_events_redact_secrets_and_carry_child_session(self, adapter):
         """Free-text fields (goal/summary/output_tail/preview) must pass the
         forced secret redaction before hitting the public /v1/runs stream,
@@ -2856,4 +2953,3 @@ class TestCreateAgentModelRecovery:
         )
         adapter._create_agent(session_id="another-session", gateway_session_key="stable-chan-1")
         assert captured[1]["model"] == "minimax/minimax-m3"
-
